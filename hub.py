@@ -6,17 +6,17 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote, urlsplit
 
 from analyzer import INFO, PASS, RANK, REVIEW, LimitExceeded, Report, analyze, file_type
-from config import MAX_FILE_BYTES, MAX_SCAN_BYTES, MAX_SCAN_SECONDS, MAX_SOURCE, MB, WORKERS
+from config import MAX_FILE_BYTES, MAX_SCAN_BYTES, MAX_SCAN_SECONDS, MAX_SOURCE, MB, parallel_map
 from deps import analyze_dependencies
 
 HUB = "https://huggingface.co"
 REPO_RE = re.compile(r"[\w-][\w.-]*/[\w-][\w.-]*", re.ASCII)
 MAX_FILES = 300
 MAX_PAGES = 20
+PAGE_SIZE = 1000  # Hub default
 BLOCK = 64 * 1024
 
 
@@ -129,12 +129,23 @@ def list_files(repo, revision):
         files += [f for f in page if f.get("type") == "file"]
         following = re.search(r'<([^>]+)>;\s*rel="next"', link)
         if not following:
-            return files, True
+            return files, len(page) < PAGE_SIZE  # a full page without a link: assume more files
         url = following[1]
     return files, False
 
 
-def scan(repo):
+class Plan:
+    """What a scan will read, listed before any file is opened."""
+
+    def __init__(self, repo, revision, targets, skipped, complete):
+        self.repo, self.revision, self.targets = repo, revision, targets
+        self.skipped, self.complete = skipped, complete
+
+    def url(self, entry):
+        return f"{HUB}/{self.repo}/resolve/{self.revision}/{quote(entry['path'])}"
+
+
+def plan(repo):
     if not REPO_RE.fullmatch(repo):
         raise HubError("Invalid repository name.")
     revision = _get_json(f"{HUB}/api/models/{repo}")[0].get("sha")
@@ -147,11 +158,15 @@ def scan(repo):
                      key=lambda f: order[file_type(f["path"])])
     skipped = [f["path"] for f in files if file_type(f["path"]) == "unsupported"]
     skipped += [f["path"] for f in targets[MAX_FILES:]]
-    budget = Budget()
+    return Plan(repo, revision, targets[:MAX_FILES], skipped, complete)
+
+
+def analyze_plan(plan):
+    skipped, complete, budget = plan.skipped, plan.complete, Budget()
 
     def run(entry):
         path, size = entry["path"], entry.get("size") or 0
-        remote = RemoteFile(f"{HUB}/{repo}/resolve/{revision}/{quote(path)}", size, budget)
+        remote = RemoteFile(plan.url(entry), size, budget)
         stream = BoundedReader(remote, BLOCK)
         if file_type(path) != "dependencies":
             return analyze(path, stream, size)
@@ -164,8 +179,7 @@ def scan(repo):
             report.add(REVIEW, f"Analysis incomplete: {exc}"[:220])
             return report.as_dict(path)
 
-    with ThreadPoolExecutor(WORKERS) as pool:
-        results = [r for r in pool.map(run, targets[:MAX_FILES]) if r]
+    results = [r for r in parallel_map(run, plan.targets) if r]
     results.sort(key=lambda r: -RANK[r["state"]])
 
     verdict = max((r["state"] for r in results), key=RANK.get, default=REVIEW)
@@ -173,6 +187,10 @@ def scan(repo):
         verdict = PASS if any(r["state"] == PASS for r in results) else REVIEW
     if RANK[verdict] < RANK[REVIEW] and (skipped or not complete):
         verdict = REVIEW
-    return {"repository": repo, "revision": revision, "verdict": verdict, "files": results,
+    return {"repository": plan.repo, "revision": plan.revision, "verdict": verdict, "files": results,
             "not_analyzed": skipped, "file_inventory_complete": complete,
             "bytes_read": MAX_SCAN_BYTES - budget.left}
+
+
+def scan(repo):
+    return analyze_plan(plan(repo))

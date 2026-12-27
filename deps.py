@@ -7,9 +7,9 @@ import json
 import re
 import tomllib
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
 
 from analyzer import DANGER, REVIEW, Report, is_dependency_file
+from config import parallel_map
 
 OSV_URL = "https://api.osv.dev/v1/query"
 MAX_PACKAGES = 150
@@ -78,16 +78,20 @@ def parse_pyproject(text, report, packages):
         packages[re.sub(r"[-_.]+", "-", name).lower(), exact[1] if exact else None] = True
 
 
+def post_json(url, payload):
+    request = urllib.request.Request(url, json.dumps(payload).encode(),
+                                     {"Content-Type": "application/json", "User-Agent": "ModelSentinel/1.0"})
+    with urllib.request.urlopen(request, timeout=20) as response:
+        return json.load(response)
+
+
 def query_osv(name, version):
     query = {"package": {"name": name, "ecosystem": "PyPI"}}
     if version:
         query["version"] = version
     found = []
     for _ in range(MAX_PAGES):
-        request = urllib.request.Request(OSV_URL, json.dumps(query).encode(),
-                                         {"Content-Type": "application/json", "User-Agent": "ModelSentinel/1.0"})
-        with urllib.request.urlopen(request, timeout=20) as response:
-            page = json.load(response)
+        page = post_json(OSV_URL, query)
         found += page.get("vulns", [])
         if not page.get("next_page_token"):
             return found
@@ -182,8 +186,7 @@ def analyze_dependencies(path, data, query=query_osv):
         except (OSError, ValueError):
             return None
 
-    with ThreadPoolExecutor(8) as pool:
-        answers = list(pool.map(lookup, selected))
+    answers = parallel_map(lookup, selected, 8)
     failed = [name for (name, _), answer in zip(selected, answers) if answer is None]
     if failed:
         report.add(REVIEW, f"OSV lookup failed for {len(failed)} package(s): {', '.join(failed[:5])}")
